@@ -1,0 +1,264 @@
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index f5f549b..9240811 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -79,12 +79,22 @@ struct segment {
+     int64_t size;
+     char *url;
+     char *key;
++    char *title;
+     enum KeyType key_type;
+     uint8_t iv[16];
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
+ };
+ 
++/* Segment byte ranges survive playlist reloads and demuxer read-ahead. */
++struct segment_metadata {
++    int64_t sequence, start_pos, end_pos, media_start_us, duration_us;
++    char *title;
++    int64_t *start_pts;
++    unsigned int n_streams;
++    struct segment_metadata *next;
++};
++
+ struct rendition;
+ 
+ enum PlaylistType {
+@@ -104,6 +114,7 @@ struct playlist {
+     uint8_t* read_buffer;
+     AVIOContext *input;
+     int input_read_done;
++    struct segment_metadata *segment_metadata;
+     AVIOContext *input_next;
+     int input_next_requested;
+     AVFormatContext *parent;
+@@ -204,6 +215,7 @@ struct variant {
+ typedef struct HLSContext {
+     AVClass *class;
+     AVFormatContext *ctx;
++    int export_segment_metadata;
+     int n_variants;
+     struct variant **variants;
+     int n_playlists;
+@@ -235,6 +247,7 @@ static void free_segment_dynarray(struct segment **segments, int n_segments)
+ {
+     int i;
+     for (i = 0; i < n_segments; i++) {
++        av_freep(&segments[i]->title);
+         av_freep(&segments[i]->key);
+         av_freep(&segments[i]->url);
+         av_freep(&segments[i]);
+@@ -260,11 +273,22 @@ static void free_init_section_list(struct playlist *pls)
+     pls->n_init_sections = 0;
+ }
+ 
++static void free_segment_metadata(struct segment_metadata **entry)
++{
++    struct segment_metadata *next = (*entry)->next;
++    av_free((*entry)->title);
++    av_free((*entry)->start_pts);
++    av_free(*entry);
++    *entry = next;
++}
++
+ static void free_playlist_list(HLSContext *c)
+ {
+     int i;
+     for (i = 0; i < c->n_playlists; i++) {
+         struct playlist *pls = c->playlists[i];
++        while (pls->segment_metadata)
++            free_segment_metadata(&pls->segment_metadata);
+         free_segment_list(pls);
+         free_init_section_list(pls);
+         av_freep(&pls->main_streams);
+@@ -735,6 +759,7 @@ static int parse_playlist(HLSContext *c, const char *url,
+     int has_iv = 0;
+     char key[MAX_URL_SIZE] = "";
+     char line[MAX_URL_SIZE];
++    char title[MAX_URL_SIZE] = "";
+     const char *ptr;
+     int close_in = 0;
+     int64_t seg_offset = 0;
+@@ -916,6 +941,8 @@ static int parse_playlist(HLSContext *c, const char *url,
+         } else if (av_strstart(line, "#EXTINF:", &ptr)) {
+             is_segment = 1;
+             duration   = atof(ptr) * AV_TIME_BASE;
++            ptr = strchr(ptr, ',');
++            av_strlcpy(title, ptr ? ptr + 1 : "", sizeof(title));
+         } else if (av_strstart(line, "#EXT-X-BYTERANGE:", &ptr)) {
+             seg_size = strtoll(ptr, NULL, 10);
+             ptr = strchr(ptr, '@');
+@@ -988,6 +1015,14 @@ static int parse_playlist(HLSContext *c, const char *url,
+                                     " set to default value to 1ms.\n", seg->url);
+                     duration = 0.001 * AV_TIME_BASE;
+                 }
++                seg->title = c->export_segment_metadata ? av_strdup(title) : NULL;
++                if (c->export_segment_metadata && !seg->title) {
++                    av_free(seg->url);
++                    av_free(seg->key);
++                    av_free(seg);
++                    ret = AVERROR(ENOMEM);
++                    goto fail;
++                }
+                 seg->duration = duration;
+                 seg->key_type = key_type;
+                 dynarray_add(&pls->segments, &pls->n_segments, seg);
+@@ -1467,6 +1502,36 @@ static int playlist_needed(struct playlist *pls)
+     return 0;
+ }
+ 
++static int record_segment_range(struct playlist *pls, const struct segment *seg, int size)
++{
++    struct segment_metadata **entry = &pls->segment_metadata;
++    int64_t media_start_us = 0;
++    int i;
++    if (!*entry)
++        for (i = 0; i < pls->cur_seq_no - pls->start_seq_no && i < pls->n_segments; i++)
++            media_start_us += pls->segments[i]->duration;
++    while (*entry && (*entry)->sequence != pls->cur_seq_no) {
++        media_start_us = (*entry)->media_start_us + (*entry)->duration_us;
++        entry = &(*entry)->next;
++    }
++    if (!*entry) {
++        *entry = av_mallocz(sizeof(**entry));
++        if (!*entry)
++            return AVERROR(ENOMEM);
++        (*entry)->title = av_strdup(seg->title ? seg->title : "");
++        if (!(*entry)->title) {
++            free_segment_metadata(entry);
++            return AVERROR(ENOMEM);
++        }
++        (*entry)->sequence = pls->cur_seq_no;
++        (*entry)->media_start_us = media_start_us;
++        (*entry)->duration_us = seg->duration;
++        (*entry)->start_pos = pls->pb.pub.pos;
++    }
++    (*entry)->end_pos = pls->pb.pub.pos + size;
++    return 0;
++}
++
+ static int read_data(void *opaque, uint8_t *buf, int buf_size)
+ {
+     struct playlist *v = opaque;
+@@ -1622,6 +1687,12 @@ reload:
+             intercept_id3(v, buf, buf_size, &ret);
+         }
+ 
++        if (c->export_segment_metadata &&
++            (!v->ctx->iformat || !strcmp(v->ctx->iformat->name, "mpegts"))) {
++            int err = record_segment_range(v, seg, ret);
++            if (err < 0)
++                return err;
++        }
+         return ret;
+     }
+     if (c->http_persistent &&
+@@ -2281,6 +2352,77 @@ static int compare_ts_with_wrapdetect(int64_t ts_a, struct playlist *pls_a,
+     return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
+ }
+ 
++/* Use the packet's byte position, not cur_seq_no: the MPEG-TS demuxer may
++ * already be reading the following segment while returning buffered packets.
++ * libavcodec copies this dictionary to AVFrame.metadata, including delayed
++ * B-frames, so a renderer can use the originating segment's EXTINF title. */
++static int export_segment_metadata(struct playlist *pls, AVPacket *pkt)
++{
++    struct segment_metadata *entry = pls->segment_metadata;
++    AVStream *stream = pls->ctx->streams[pkt->stream_index];
++    AVDictionary *metadata = NULL;
++    uint8_t *data;
++    size_t size;
++    unsigned int i;
++    int ret = 0;
++
++    if (strcmp(pls->ctx->iformat->name, "mpegts") ||
++        stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++        pkt->pos < 0 || pkt->pts == AV_NOPTS_VALUE)
++        return 0;
++    while (entry && !(entry->start_pos <= pkt->pos && pkt->pos < entry->end_pos))
++        entry = entry->next;
++    if (!entry)
++        return 0;
++    if (entry->n_streams < pls->ctx->nb_streams) {
++        int64_t *pts = av_realloc_array(entry->start_pts, pls->ctx->nb_streams, sizeof(*pts));
++        if (!pts)
++            return AVERROR(ENOMEM);
++        entry->start_pts = pts;
++        for (i = entry->n_streams; i < pls->ctx->nb_streams; i++)
++            pts[i] = AV_NOPTS_VALUE;
++        entry->n_streams = pls->ctx->nb_streams;
++    }
++    if (entry->start_pts[pkt->stream_index] == AV_NOPTS_VALUE)
++        entry->start_pts[pkt->stream_index] = pkt->pts;
++
++    if (!entry->title[0])
++        goto prune;
++    data = av_packet_get_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA, &size);
++    ret = av_packet_unpack_dictionary(data, size, &metadata);
++    if (ret < 0)
++        goto done;
++    av_dict_set(&metadata, "hls_segment_title", entry->title, 0);
++    av_dict_set_int(&metadata, "hls_segment_start_pts", entry->start_pts[pkt->stream_index], 0);
++    av_dict_set_int(&metadata, "hls_segment_time_base_num", stream->time_base.num, 0);
++    av_dict_set_int(&metadata, "hls_segment_time_base_den", stream->time_base.den, 0);
++    av_dict_set_int(&metadata, "hls_segment_sequence", entry->sequence, 0);
++    av_dict_set_int(&metadata, "hls_segment_media_time_us", entry->media_start_us, 0);
++    av_dict_set_int(&metadata, "hls_segment_duration_us", entry->duration_us, 0);
++    data = av_packet_pack_dictionary(metadata, &size);
++    if (!data) {
++        ret = AVERROR(ENOMEM);
++        goto done;
++    }
++    ret = av_packet_add_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA, data, size);
++    if (ret < 0)
++        av_free(data);
++
++prune:
++    /* Each video stream has reached this range; earlier packet metadata is now
++     * owned by the packets/frames themselves, even across playlist reloads. */
++    for (i = 0; i < entry->n_streams; i++)
++        if (pls->ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
++            pls->ctx->streams[i]->discard != AVDISCARD_ALL && entry->start_pts[i] == AV_NOPTS_VALUE)
++            break;
++    if (i == entry->n_streams)
++        while (pls->segment_metadata != entry)
++            free_segment_metadata(&pls->segment_metadata);
++done:
++    av_dict_free(&metadata);
++    return ret;
++}
++
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2316,6 +2458,11 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                             get_timebase(pls), AV_TIME_BASE_Q);
+                 }
+ 
++                if (c->export_segment_metadata) {
++                    ret = export_segment_metadata(pls, pls->pkt);
++                    if (ret < 0)
++                        return ret;
++                }
+                 seg = current_segment(pls);
+                 if (seg && seg->key_type == KEY_SAMPLE_AES && !strstr(pls->ctx->iformat->name, "mov")) {
+                     enum AVCodecID codec_id = pls->ctx->streams[pls->pkt->stream_index]->codecpar->codec_id;
+@@ -2493,6 +2640,8 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         pb->buf_end = pb->buf_ptr = pb->buffer;
+         /* Reset the pos, to let the mpegts demuxer know we've seeked. */
+         pb->pos = 0;
++        while (pls->segment_metadata)
++            free_segment_metadata(&pls->segment_metadata);
+         /* Flush the packet queue of the subdemuxer. */
+         ff_read_frame_flush(pls->ctx);
+ 
+@@ -2557,6 +2706,8 @@ static int hls_probe(const AVProbeData *p)
+ #define OFFSET(x) offsetof(HLSContext, x)
+ #define FLAGS AV_OPT_FLAG_DECODING_PARAM
+ static const AVOption hls_options[] = {
++    {"export_segment_metadata", "Attach MPEG-TS segment titles and video origins to packets",
++        OFFSET(export_segment_metadata), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"live_start_index", "segment index to start live streams at (negative values are from the end)",
+         OFFSET(live_start_index), AV_OPT_TYPE_INT, {.i64 = -3}, INT_MIN, INT_MAX, FLAGS},
+     {"prefer_x_start", "prefer to use #EXT-X-START if it's in playlist instead of live_start_index",
